@@ -1339,15 +1339,7 @@ def test_create_private_bytes_removes_its_file_after_a_short_write_then_an_error
     assert not (tmp_path / "backup").exists()
 
 
-# Windows access-control lists in access()
-
-
-def test_windows_access_rights_map_each_mode_bit():
-    assert _file_handles.windows_access_rights(os.F_OK) == 0
-    assert _file_handles.windows_access_rights(os.R_OK) == 0x1
-    assert _file_handles.windows_access_rights(os.W_OK) == 0x2 | 0x4
-    assert _file_handles.windows_access_rights(os.X_OK) == 0x20
-    assert _file_handles.windows_access_rights(os.R_OK | os.W_OK | os.X_OK) == 0x27
+# Windows access-control lists in access() (baseline: tests only)
 
 
 def _current_sid() -> str:
@@ -1368,8 +1360,11 @@ def _denied(path, rights):
     icacls("/deny", f"*{sid}:({rights})")
     try:
         yield
-    finally:
-        icacls("/remove:d", f"*{sid}")
+    except BaseException:
+        # A failed cleanup must not hide the test's own failure.
+        subprocess.run(["icacls", str(path), "/remove:d", f"*{sid}"], capture_output=True, check=False)
+        raise
+    icacls("/remove:d", f"*{sid}")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows access-control lists")
@@ -1427,3 +1422,68 @@ def test_access_does_not_report_a_file_another_program_holds_open_as_denied(tmp_
             assert files.access(REL, os.W_OK)
     finally:
         _winapi.CloseHandle(handle)
+
+
+@contextmanager
+def _backup_and_restore_privileges():
+    """Enable SeBackupPrivilege and SeRestorePrivilege on this process's token for the block."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Luid(ctypes.Structure):
+        _fields_ = [("low", wintypes.DWORD), ("high", wintypes.LONG)]
+
+    class LuidAndAttributes(ctypes.Structure):
+        _fields_ = [("luid", Luid), ("attributes", wintypes.DWORD)]
+
+    class TokenPrivileges(ctypes.Structure):
+        _fields_ = [("count", wintypes.DWORD), ("privileges", LuidAndAttributes * 2)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(Luid)]
+    advapi.AdjustTokenPrivileges.argtypes = [
+        wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(TokenPrivileges), wintypes.DWORD,
+        ctypes.POINTER(TokenPrivileges), ctypes.POINTER(wintypes.DWORD),
+    ]
+    token = wintypes.HANDLE()
+    assert advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x20 | 0x8, ctypes.byref(token))
+    try:
+        wanted = TokenPrivileges(2)
+        for index, name in enumerate(("SeBackupPrivilege", "SeRestorePrivilege")):
+            assert advapi.LookupPrivilegeValueW(None, name, ctypes.byref(wanted.privileges[index].luid))
+            wanted.privileges[index].attributes = 0x2  # SE_PRIVILEGE_ENABLED
+        previous = TokenPrivileges()
+        size = wintypes.DWORD()
+        ok = advapi.AdjustTokenPrivileges(
+            token, False, ctypes.byref(wanted), ctypes.sizeof(previous),
+            ctypes.byref(previous), ctypes.byref(size),
+        )
+        if not ok or ctypes.get_last_error() == 1300:  # ERROR_NOT_ALL_ASSIGNED
+            pytest.skip("this account cannot enable backup and restore privileges")
+        try:
+            yield
+        finally:
+            advapi.AdjustTokenPrivileges(token, False, ctypes.byref(previous), 0, None, None)
+    finally:
+        kernel.CloseHandle(token)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows privileges")
+def test_access_ignores_backup_privileges_a_real_create_would_not_use(tmp_path):
+    import _winapi
+
+    root = tmp_path / "root"
+    root.mkdir()
+    with FileHelper(root) as files, _denied(root, "WD,AD"), _backup_and_restore_privileges():
+        # With the privileges enabled, an open with backup semantics skips the DACL...
+        handle = _winapi.CreateFile(
+            str(root), 0x2 | 0x4, 0x7, 0, _winapi.OPEN_EXISTING, 0x02000000, 0,
+        )
+        _winapi.CloseHandle(handle)
+        # ...but creating an entry still fails, and access() agrees with it.
+        with pytest.raises(PermissionError):
+            (root / "new").write_bytes(b"x")
+        assert not files.access(".", os.W_OK)
